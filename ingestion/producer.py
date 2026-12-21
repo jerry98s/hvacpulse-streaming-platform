@@ -16,12 +16,14 @@ import time
 from collections import Counter
 
 from ingestion.simulator import HvacSimulator
+from streaming.config import load_settings
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    settings = load_settings()
     parser = argparse.ArgumentParser(description="HVACPulse telemetry producer")
-    parser.add_argument("--bootstrap-servers", default="127.0.0.1:19092")
-    parser.add_argument("--topic", default="hvac.telemetry")
+    parser.add_argument("--bootstrap-servers", default=settings.kafka_bootstrap)
+    parser.add_argument("--topic", default=settings.topic)
     parser.add_argument("--rate", type=float, default=50.0, help="events per second")
     parser.add_argument("--duration-sec", type=float, default=60.0)
     parser.add_argument("--count", type=int, default=None, help="override duration with a fixed count")
@@ -29,12 +31,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--anomaly-rate", type=float, default=0.15)
     parser.add_argument("--source", choices=["air", "plant"], default="air")
     parser.add_argument("--plant-config", default=None)
+    parser.add_argument("--wall-clock", action="store_true", help="air only: timestamp events as they are generated")
     parser.add_argument("--replay", action="store_true", help="plant only: emit historical 15-minute samples ending now")
     args = parser.parse_args(argv)
     if args.rate < 0 or args.duration_sec <= 0 or (args.count is not None and args.count <= 0):
         parser.error("rate must be nonnegative, duration and count must be positive")
     if not 0 <= args.anomaly_rate <= 1 or (args.replay and args.source != "plant"):
         parser.error("anomaly rate must be within [0,1]; replay requires --source plant")
+    if args.wall_clock and args.source != "air":
+        parser.error("--wall-clock requires --source air")
     return args
 
 
@@ -64,12 +69,11 @@ def main(argv: list[str] | None = None) -> int:
 
         from ingestion.plant_events import PlantSimulator
         from plant.contracts import Plant
-        from streaming.config import load_settings
 
         config = Path(args.plant_config) if args.plant_config else load_settings().plant_config
         simulator = PlantSimulator(Plant.load(config), seed=args.seed, replay=args.replay, anomaly_rate=args.anomaly_rate)
     else:
-        simulator = HvacSimulator(seed=args.seed, anomaly_rate=args.anomaly_rate)
+        simulator = HvacSimulator(seed=args.seed, anomaly_rate=args.anomaly_rate, wall_clock=args.wall_clock)
     total = args.count if args.count is not None else int(args.rate * args.duration_sec)
     interval = 1.0 / args.rate if args.rate > 0 else 0.0
 

@@ -22,6 +22,8 @@ param(
     [double]$AnomalyRate = 0.15,
     [string]$Topic = "hvac.telemetry",
     [int]$Partitions = 6,
+    [switch]$Live,
+    [int]$TimeoutSec = 300,
     [switch]$SimulateControl,
     [string]$PythonExecutable = ""
 )
@@ -31,8 +33,19 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $ComposeFile = Join-Path $RepoRoot "infra\docker\compose\docker-compose.yml"
 
 $Python = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $Python)) { $Python = Join-Path $RepoRoot ".venv/bin/python" }
 if ($PythonExecutable) { $Python = $PythonExecutable }
 if (-not (Test-Path $Python)) { $Python = "python" }
+if ($Live -and $Task -notin @("simulate", "bronze", "silver", "benchmark")) {
+    throw "-Live is supported for simulate, bronze, silver, and benchmark."
+}
+if ($Live -and -not $env:HVACPULSE_DATA_ROOT) {
+    throw "Set HVACPULSE_DATA_ROOT to a separate live-run directory."
+}
+if ($Live -and ($env:HVACPULSE_CHECKPOINT_ROOT -or ($env:HVACPULSE_CATALOG -and $env:HVACPULSE_SCHEMA))) {
+    throw "-Live uses local tables and checkpoints under HVACPULSE_DATA_ROOT. Unset the checkpoint and Unity Catalog overrides."
+}
+$PreviousTopic = $env:HVACPULSE_TOPIC
 $env:HVACPULSE_TOPIC = $Topic
 
 function Invoke-Plant {
@@ -67,22 +80,25 @@ function Invoke-Down {
 function Invoke-Topics {
     Push-Location $RepoRoot
     try {
-        # Broker-agnostic: works whether the broker is our hvacpulse-kafka
-        # container or another compose project's broker on 9092.
+        # Use the same configured broker and topic as the producer and Spark.
         # Single quotes only: PowerShell mangles embedded double quotes in -c.
         & $Python -c @"
+import sys
 from kafka.admin import KafkaAdminClient, NewTopic
-admin = KafkaAdminClient(bootstrap_servers='127.0.0.1:19092')
+from streaming.config import load_settings
+settings = load_settings()
+topic = settings.topic
+admin = KafkaAdminClient(bootstrap_servers=settings.kafka_bootstrap)
 try:
-    admin.create_topics([NewTopic('$Topic', num_partitions=$Partitions, replication_factor=1)])
-    print('created topic $Topic')
+    admin.create_topics([NewTopic(topic, num_partitions=int(sys.argv[1]), replication_factor=1)])
+    print('created topic', topic)
 except Exception as exc:
     if 'TopicAlreadyExists' in type(exc).__name__:
-        print('topic $Topic already exists')
+        print('topic already exists:', topic)
     else:
         raise
-print(admin.describe_topics(['$Topic']))
-"@
+print(admin.describe_topics([topic]))
+"@ $Partitions
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally { Pop-Location }
 }
@@ -90,8 +106,9 @@ print(admin.describe_topics(['$Topic']))
 function Invoke-Simulate {
     Push-Location $RepoRoot
     try {
-        & $Python -m ingestion.producer --bootstrap-servers 127.0.0.1:19092 `
-            --topic $Topic --count $Count --rate $Rate --anomaly-rate $AnomalyRate
+        $Mode = @()
+        if ($Live) { $Mode += "--wall-clock" }
+        & $Python -m ingestion.producer --count $Count --rate $Rate --anomaly-rate $AnomalyRate @Mode
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally { Pop-Location }
 }
@@ -99,7 +116,9 @@ function Invoke-Simulate {
 function Invoke-Bronze {
     Push-Location $RepoRoot
     try {
-        & $Python -m streaming.jobs.bronze_ingest --once
+        $Mode = @()
+        if (-not $Live) { $Mode += "--once" }
+        & $Python -m streaming.jobs.bronze_ingest @Mode
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally { Pop-Location }
 }
@@ -107,7 +126,9 @@ function Invoke-Bronze {
 function Invoke-Silver {
     Push-Location $RepoRoot
     try {
-        & $Python -m streaming.jobs.silver_transform --once
+        $Mode = @()
+        if (-not $Live) { $Mode += "--once" }
+        & $Python -m streaming.jobs.silver_transform @Mode
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally { Pop-Location }
 }
@@ -147,7 +168,9 @@ function Invoke-Reconcile {
 function Invoke-Benchmark {
     Push-Location $RepoRoot
     try {
-        & $Python scripts\local\benchmark.py
+        $Mode = @()
+        if ($Live) { $Mode += @("--live-count", "$Count", "--timeout-sec", "$TimeoutSec") }
+        & $Python scripts/local/benchmark.py @Mode
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     } finally { Pop-Location }
 }
@@ -264,4 +287,5 @@ switch ($Task) {
 }
 } finally {
     $env:HVACPULSE_RUN_ID = $PreviousRunId
+    $env:HVACPULSE_TOPIC = $PreviousTopic
 }

@@ -13,7 +13,7 @@ shared:
     kafka_offset: Kafka offset of the source record; with topic and partition it locates the exact message.
     kafka_timestamp: Broker append time of the source record (UTC).
     bronze_ingest_ts: Time Spark ingested the record into Bronze (UTC); drives the dedup watermark.
-    silver_commit_ts: Time the row became observable in Silver (UTC); tracks Silver processing completion.
+    silver_commit_ts: UTC timestamp evaluated inside the Silver write; not the Delta visibility time.
     ingest_date: Partition column, the UTC date of bronze_ingest_ts.
 
   telemetry: &telemetry

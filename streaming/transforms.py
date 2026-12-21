@@ -184,10 +184,9 @@ def with_validation(
 
 
 def silver_projection(df: DataFrame) -> DataFrame:
-    """Project a validated batch to exactly the Silver column contract.
-    
-    Adds silver_commit_ts to mark when each row becomes observable in Silver,
-    distinct from bronze_ingest_ts (when it landed in Bronze).
+    """Project a validated batch to the Silver contract, including its write-time timestamp.
+
+    Spark evaluates silver_commit_ts inside the write, before the Delta snapshot is visible.
     """
     return df.select(*[c for c in SILVER_COLUMNS if c != "silver_commit_ts"]).withColumn(
         "silver_commit_ts", current_timestamp()

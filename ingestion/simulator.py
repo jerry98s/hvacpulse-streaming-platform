@@ -20,6 +20,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 from pathlib import Path
+from uuid import uuid4
 
 from fastavro import parse_schema
 from fastavro import schemaless_writer
@@ -93,12 +94,14 @@ class HvacSimulator:
         anomaly_rate: float = 0.15,
         devices: list[DeviceSpec] | None = None,
         start_time: datetime | None = None,
+        wall_clock: bool = False,
     ) -> None:
         self._rng = random.Random(seed)
         self.devices = list(devices or DEFAULT_DEVICES)
         self.anomaly_rate = anomaly_rate
         self._schemas = {1: load_avro_schema(1), 2: load_avro_schema(2)}
         self._clock = start_time or datetime.now(timezone.utc)
+        self._live_id = uuid4().hex if wall_clock else None
         self._seq: dict[str, int] = {d.device_id: 0 for d in self.devices}
         self._last_sent: dict[str, SimulatedEvent] = {}
         self._frozen_measurements: dict[str, dict] = {}
@@ -106,8 +109,13 @@ class HvacSimulator:
     # -- event factory ------------------------------------------------------
 
     def _tick(self, seconds: float = 5.0) -> str:
-        self._clock += timedelta(seconds=seconds)
+        if self._live_id is None:
+            self._clock += timedelta(seconds=seconds)
         return self._clock.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    def _event_id(self) -> str:
+        prefix = f"evt-{self._live_id}" if self._live_id else "evt"
+        return f"{prefix}-{self._rng.getrandbits(64):016x}"
 
     def _next_event(self, device: DeviceSpec, *, event_time: str | None = None) -> dict:
         self._seq.setdefault(device.device_id, 0)
@@ -117,7 +125,8 @@ class HvacSimulator:
             rng=self._rng,
             sequence_number=self._seq[device.device_id],
             event_time=event_time or self._tick(),
-            boot_id=f"boot-{self._clock:%Y%m%d}-{device.device_id}",
+            event_id=self._event_id(),
+            boot_id=f"boot-{self._live_id or self._clock.strftime('%Y%m%d')}-{device.device_id}",
         )
 
     def _to_wire(self, event: dict, label: str, *, schema_version: int | None = None) -> SimulatedEvent:
@@ -217,6 +226,8 @@ class HvacSimulator:
             CORRUPT_BYTES: self._corrupt_bytes,
         }
         for _ in range(count):
+            if self._live_id:
+                self._clock = datetime.now(timezone.utc)
             device = self._rng.choice(self.devices)
             label = VALID
             wire: SimulatedEvent | None = None
@@ -243,7 +254,7 @@ def build_correction(simulator: HvacSimulator, original: dict, *, new_power_kw: 
     """Build a late-correction revision: new event_id, same logical_event_id."""
     correction = dict(original)
     # Deliberately uses the real RNG: a correction is a *new* physical event.
-    correction["event_id"] = f"evt-{simulator._rng.getrandbits(64):016x}"
+    correction["event_id"] = simulator._event_id()
     correction["revision_number"] = int(original.get("revision_number", 1)) + 1
     correction["supersedes_event_id"] = original["event_id"]
     # A correction changes what was observed, not when it was observed. Keeping

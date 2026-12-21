@@ -1,4 +1,4 @@
-"""Benchmark report: end-to-end latency percentiles from the last local run.
+"""Report drained-run timings or measure sensor-to-Silver visibility live.
 
 Reads Bronze/Silver/Quarantine via delta-rs (no Spark) and reports:
   - source latency   (kafka_timestamp - event_time)
@@ -7,19 +7,26 @@ Reads Bronze/Silver/Quarantine via delta-rs (no Spark) and reports:
   - end-to-end latency (silver_commit_ts - event_time)
   - throughput estimate and quarantine rate
 
-All latencies measure wall-clock observability boundaries, not synthetic event time.
+Drained-run timestamps are written inside Spark jobs and the demo event clock
+is synthetic. They do not measure live visibility. Live mode polls the Delta
+snapshot and reports when each wall-clock event was first read successfully.
 
-Usage: python scripts/local/benchmark.py [--csv out.csv]
+Usage: python scripts/local/benchmark.py [--csv out.csv] [--live-count N] [--timeout-sec S]
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import time
+from contextlib import suppress
+from datetime import datetime
+from datetime import timezone
 from pathlib import Path
 
 import pandas as pd
 from deltalake import DeltaTable
+from deltalake.exceptions import TableNotFoundError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_ROOT = Path(os.environ.get("HVACPULSE_DATA_ROOT", str(REPO_ROOT / ".local")))
@@ -44,10 +51,62 @@ def percentiles(series: pd.Series) -> dict[str, float]:
     }
 
 
+def measure_live(topic: str, expected: int, timeout: int) -> pd.DataFrame:
+    """Observe a single clean producer run that starts after the readiness message."""
+    path = DATA_ROOT / "delta" / "silver_telemetry_history"
+    started = datetime.now(timezone.utc)
+    deadline = time.monotonic() + timeout
+    table = None
+    version = None
+    latencies: dict[str, float] = {}
+    print(f"Ready: send {expected} wall-clock events without anomalies to {topic}.", flush=True)
+    while time.monotonic() < deadline:
+        if table is None and (path / "_delta_log").is_dir():
+            # The writer can create the directory before its first commit.
+            with suppress(TableNotFoundError):
+                table = DeltaTable(str(path))
+        if table is not None:
+            table.update_incremental()
+            if table.version() != version:
+                version = table.version()
+                rows = table.to_pandas(
+                    columns=["event_id", "event_time"],
+                    filters=[("kafka_topic", "=", topic), ("event_time", ">=", started)],
+                )
+                observed = datetime.now(timezone.utc)
+                if rows["event_id"].duplicated().any() or len(rows) > expected:
+                    raise ValueError(f"Unexpected Silver rows in live cohort (read {len(rows)}, expected {expected}).")
+                for event_id, event_time in rows.itertuples(index=False, name=None):
+                    latency = (observed - event_time).total_seconds()
+                    if latency < 0:
+                        raise ValueError("Future event timestamp in live cohort; use wall-clock events on this host.")
+                    latencies.setdefault(event_id, latency)
+                if len(latencies) == expected:
+                    return pd.DataFrame({"sensor_to_silver_visible_s": percentiles(pd.Series(latencies))}).T
+        time.sleep(1)
+    raise TimeoutError(f"Timed out with {len(latencies)}/{expected} accepted events visible in Silver.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--csv", type=Path, default=None, help="Optional CSV output path")
+    parser.add_argument("--live-count", type=int, help="Number of clean events to observe in live mode")
+    parser.add_argument("--timeout-sec", type=int, default=300, help="Live observation timeout (default: 300)")
     args = parser.parse_args()
+
+    if args.live_count is not None:
+        if args.live_count <= 0 or args.timeout_sec <= 0:
+            parser.error("live count and timeout must be positive")
+        try:
+            report = measure_live(os.environ.get("HVACPULSE_TOPIC", "hvac.telemetry"), args.live_count, args.timeout_sec)
+        except (ValueError, TimeoutError) as exc:
+            print(exc)
+            return 1
+        print(f"Observed {args.live_count} accepted events (seconds; includes polling and read time).")
+        print(report.to_string())
+        if args.csv:
+            report.to_csv(args.csv)
+        return 0
 
     silver = load("silver_telemetry_history")
     quarantine = load("quarantine_events")

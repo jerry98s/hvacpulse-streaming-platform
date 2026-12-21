@@ -1,4 +1,4 @@
-# HVACPulse: Streaming Telemetry, Learning and Mock Control
+# HVACPulse: Reliable Streaming Telemetry for Industrial HVAC
 
 [![ci](https://github.com/jerry98s/hvacpulse-streaming-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/jerry98s/hvacpulse-streaming-platform/actions/workflows/ci.yml)
 
@@ -7,10 +7,9 @@
 | Signal | What to check |
 |---|---|
 | **CI** | The badge above. Every push to `main` runs Ruff, unit tests, Spark and Delta suites, dashboard render tests, a live Kafka-to-mock-control integration test, both Avro compatibility checks, and Terraform fmt/validate. |
-| **Tests** | `uv run pytest tests/unit -m unit` → **159 passed** locally; Spark, Delta, dashboard and Kafka suites run as separate CI jobs. |
-| **Idempotent writes** | `tests/delta/test_job_idempotency.py` retries and replays the quarantine, Gold history and restatement MERGEs and checks no row is duplicated. |
+| **Live benchmark** | [Run a concurrent Kafka → Bronze → Silver benchmark](docs/runbooks/live-streaming.md) and measure when an observer can read accepted rows. The five-second p95 target is not a demonstrated SLA. |
+| **Idempotent writes** | [Delta tests](tests/delta/test_portfolio_demo.py) verify that replay repairs Silver current after a partial write without duplicating history. |
 | **Restatement** | Gold `OPEN → FINAL → RESTATED` with `metric_version` + `_content_hash`; a corrected window keeps prior versions in `gold_hvac_metrics_history`. |
-| **Safety gates** | A mock control decision is `BLOCKED` when any gate fails (e.g. `reason=MODEL_NOT_APPROVED`, `plan=null`); nothing actuates equipment. |
 | **Contracts** | `contracts/check_compatibility.py` enforces transitive backward compatibility across all retained Avro versions in CI. |
 
 **Verify it yourself** (three commands, no secrets needed):
@@ -25,44 +24,16 @@ The dashboard below reads the Delta tables directly over delta-rs (no Spark sess
 
 ![Air-handler energy dashboard](docs/assets/dashboard-air-handler.png)
 
-## Executive Summary
+## What the Platform Does
 
-HVACPulse collects HVAC telemetry, builds trustworthy streaming features, trains cooling-load models, and evaluates constrained control plans against a mock plant. Kafka and Delta Lake are the shared backbone; there is no separate offline pilot pipeline.
+HVACPulse turns unreliable equipment telemetry into trusted operations and energy data. It uses Kafka locally, Event Hubs on Azure, and Spark Structured Streaming with Delta Lake.
 
-The platform simulates HVAC events produced by Building Management Systems, IoT gateways and equipment sensors. Events are ingested through Apache Kafka locally and Azure Event Hubs' Kafka-compatible endpoint in Azure. Spark Structured Streaming and Databricks Lakeflow process the data into Delta Lake Bronze, Silver, Quarantine and Gold layers.
+1. **Ingest:** Bronze preserves every Kafka delivery, including retries and corrupt bytes.
+2. **Canonicalize:** Silver validates Avro, resolves retries and revisions, and maintains current readings. Corrupt records go to quarantine; valid alarming readings remain available for operational signals.
+3. **Analyze:** Gold publishes energy, sample coverage and equipment-health metrics. The local demo runs these as bounded jobs. Energy currently assumes the configured reporting interval; it does not integrate irregular samples or impute gaps.
+4. **Reconcile:** Late revisions can restate published energy windows without deleting their prior versions.
 
-The resulting datasets support:
-
-- Real-time HVAC monitoring
-- Energy-consumption analysis
-- Sensor and equipment-health detection
-- Data-quality observability
-- Auditable AI recommendations
-- Historical replay and model development
-
-The project demonstrates production-oriented Kafka, Spark Streaming, Delta Lake, Lakeflow, Unity Catalog, data quality, schema evolution, failure recovery, cost-aware scaling and cloud deployment.
-
-The primary plant flow is:
-
-```text
-Mock raw tags → Avro/Kafka → immutable Bronze → validated plant Silver
-  → streaming features + measured labels → chronological model training
-  → current-load estimation → constrained plan → shadow / simulated ACK
-  └──────────────── next mock telemetry reflects the ACKed plan ──────┘
-```
-
-The existing air-handler Avro v1/v2, quality and Gold jobs remain supported on
-the same backbone. Plant snapshots have their own Avro record family and table
-grain; water-loop measurements are not forced into air-temperature columns.
-See [the plant pipeline runbook](docs/runbooks/plant-pipeline.md) for contracts,
-commands, safety boundaries and migration from the removed `pilot` runner.
-
-```powershell
-uv sync --group dev --group dashboard
-.\scripts\local\run_local_stack.ps1 -Task plant-all
-# Opt in to simulated acknowledgements and feedback; never physical control:
-.\scripts\local\run_local_stack.ps1 -Task plant-cycle -SimulateControl
-```
+Cooling-load models, optimization and simulated feedback are an [optional mock-plant application](docs/runbooks/plant-pipeline.md), not prerequisites for this flow. Plant snapshots keep their own immutable business grain; they do not inherit air-handler revision semantics.
 
 ---
 
@@ -100,7 +71,7 @@ The platform must:
 5. Recover from pipeline failures without corrupting results.
 6. Support controlled firmware-driven schema changes.
 7. Produce real-time energy and equipment-health metrics.
-8. Block advisory recommendations when input data is unsafe.
+8. Keep optional advisory outputs gated on trustworthy input data.
 9. Provide lineage, quality metrics and operational monitoring.
 10. Run from one shared PySpark codebase locally and on Azure Databricks.
 11. Treat cost as a first-class design constraint at scale.
@@ -564,19 +535,20 @@ This permits cost comparisons as volume and customer count grow.
 
 ## Performance Benchmark and Measured Latency
 
-The p95 latency below five seconds is initially an engineering target, not a demonstrated result. The project must not claim that target as achieved until the full pipeline has been benchmarked.
+The [local live run](docs/runbooks/live-streaming.md#recorded-local-baseline) measured
+13.404 s p95 from the simulated sensor to readable Silver at 10 events/s.
+Below five seconds remains a target; cloud throughput and cost are unmeasured.
 
 ### Latency Definitions
 
-- **Source latency**: Kafka timestamp − event_time
-- **Processing latency**: Silver commit timestamp − Kafka timestamp
-- **End-to-end latency**: Silver commit timestamp − event_time
+- **Live sensor-to-Silver latency**: first successful read from the Silver Delta snapshot − wall-clock `event_time`. Includes observer polling and read time.
+- **Bounded-run diagnostics**: compare Kafka, Bronze and Silver write-time timestamps. These are not visibility times, and the demo's synthetic `event_time` is unsuitable for a wall-clock latency claim.
 
 The simulator and processing environment must use synchronized clocks for end-to-end measurement.
 
 ### Benchmark Workloads
 
-Each workload runs after a warm-up period and is repeated at least three times.
+For future scale tests, warm up and repeat each workload at least three times.
 
 | Scenario | Input rate | Failure conditions |
 |---|---|---|
@@ -739,7 +711,7 @@ The final portfolio demo shows:
 
 | Metric | Demonstration target |
 |---|---|
-| Sensor-to-Silver latency | p95 below five seconds (**TARGET**, pending benchmark) |
+| Sensor-to-Silver latency | p95 below five seconds (**target**, not met by the recorded local baseline) |
 | Duplicate Silver events | Zero after replay testing |
 | Invalid-event handling | 100% retained with error reasons |
 | Pipeline recovery | Resume from checkpoint without manual offset changes |
@@ -826,7 +798,7 @@ The project's central principle is:
 Prerequisites: Docker Desktop, Python 3.10+, Java 11/17 (for Spark), [uv](https://docs.astral.sh/uv/).
 
 ```powershell
-uv sync --group dev                                        # install deps (first Spark run also downloads Delta jars)
+uv sync --group dev --group dashboard                      # includes the Delta reader for verify and benchmark
 .\.venv\Scripts\python.exe -m pytest tests/unit -m unit    # offline checks, matches CI
 .\.venv\Scripts\python.exe contracts\check_compatibility.py contracts\avro    # CI checks both
 .\.venv\Scripts\python.exe contracts\check_compatibility.py contracts\plant   # schema families
@@ -868,6 +840,9 @@ unchanged. Replay procedures:
 [docs/runbooks/local-replay.md](./docs/runbooks/local-replay.md).
 
 ### Local Run Evidence
+
+The run below exercises a bounded demo, not steady-state streaming. For wall-clock
+latency and restart measurement, use the [live runbook](docs/runbooks/live-streaming.md).
 
 Captured from a real end-to-end run on Windows 11 (Spark 3.5.5, Delta Lake
 3.2.1, Kafka 3.9.1 KRaft single broker, `HVACPULSE_DATA_ROOT=C:\Temp\hvacpulse-local`):
@@ -917,7 +892,7 @@ that correctly no-op):
 | EQUIPMENT_UNKNOWN | 21 |
 
 **Benchmark** (`scripts/local/benchmark.py` on the same run): 5 devices,
-222.9 s span, 8.86 events/s avg sustained throughput into Silver, quarantine
+222.9 s span, 8.86 events/s bounded-run average, quarantine
 rate 13.4%, processing latency p50 217.7s / p99 237.7s (dominated by the
 batch-drain model, not per-record cost). Note: `source_latency_s` prints
 negative because the simulator's synthetic event clock ticks +5 s per event

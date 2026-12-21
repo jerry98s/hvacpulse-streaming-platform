@@ -27,6 +27,17 @@ def test_simulator_is_deterministic_per_seed():
     assert a == b
 
 
+def test_wall_clock_uses_current_time_and_fresh_identity_per_run():
+    before = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    runs = [list(HvacSimulator(seed=1, anomaly_rate=0, wall_clock=True).events(20)) for _ in range(2)]
+    after = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    assert all(before <= wire.event["event_time"] <= after for run in runs for wire in run)
+    assert {wire.event["event_id"] for wire in runs[0]}.isdisjoint(
+        wire.event["event_id"] for wire in runs[1]
+    )
+    assert runs[0][0].event["boot_id"] != runs[1][0].event["boot_id"]
+
+
 def test_anomaly_mix_covers_expected_labels():
     labels = {e.label for e in HvacSimulator(seed=3, anomaly_rate=0.5).events(2000)}
     assert VALID in labels
