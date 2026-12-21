@@ -110,13 +110,13 @@ def _merge_inserts(
     )
 
 
-def _update_current(spark: SparkSession, settings: Settings, inserted: DataFrame) -> None:
+def _update_current(spark: SparkSession, settings: Settings, accepted: DataFrame) -> None:
     """Update only affected logical IDs in current using revision-aware MERGE.
     
     Equal-revision conflicts are resolved deterministically by event_time,
     then bronze_ingest_ts, then event_id (lexicographically).
     """
-    affected_ids = inserted.select("logical_event_id").distinct()
+    affected_ids = accepted.select("logical_event_id").distinct()
     history = settings.read_delta(spark, settings.silver_history_path)
     history_affected = history.join(affected_ids, "logical_event_id", "inner")
     
@@ -136,7 +136,7 @@ def _update_current(spark: SparkSession, settings: Settings, inserted: DataFrame
     (
         target.alias("t")
         .merge(updates.alias("s"), "t.logical_event_id = s.logical_event_id")
-        .whenMatchedUpdateAll()
+        .whenMatchedUpdateAll(condition="t.event_id <> s.event_id")
         .whenNotMatchedInsertAll()
         .execute()
     )
@@ -144,7 +144,13 @@ def _update_current(spark: SparkSession, settings: Settings, inserted: DataFrame
 
 def _process_microbatch(spark: SparkSession, settings: Settings, batch_df: DataFrame) -> None:
     batch_df = batch_df.persist()
+    try:
+        _publish_microbatch(spark, settings, batch_df)
+    finally:
+        batch_df.unpersist()
 
+
+def _publish_microbatch(spark: SparkSession, settings: Settings, batch_df: DataFrame) -> None:
     quarantine = batch_df.filter(col("error_code").isNotNull())
     valid = batch_df.filter(col("error_code").isNull())
 
@@ -168,22 +174,22 @@ def _process_microbatch(spark: SparkSession, settings: Settings, batch_df: DataF
 
     if settings.delta_exists(spark, settings.silver_history_path):
         history = settings.read_delta(spark, settings.silver_history_path)
-        inserts, _retries, conflicts = split_batch_against_history(candidates, history)
+        inserts, retries, conflicts = split_batch_against_history(candidates, history)
         _merge_quarantine(
             spark,
             settings,
             conflicts.withColumn("error_code", lit(IDEMPOTENCY_CONFLICT)),
             settings.quarantine_path,
         )
+        affected = inserts.select("logical_event_id").unionByName(retries.select("logical_event_id"))
     else:
-        inserts = candidates
+        affected = inserts = candidates
 
-    projected_inserts = silver_projection(inserts)
-    _merge_inserts(spark, settings, projected_inserts, settings.silver_history_path)
-    if projected_inserts.limit(1).count() > 0:
-        _update_current(spark, settings, projected_inserts)
-
-    batch_df.unpersist()
+    _merge_inserts(spark, settings, silver_projection(inserts), settings.silver_history_path)
+    # A previous attempt can commit history before failing to update current.
+    # Same-payload retries must repair current even when history has no inserts.
+    if affected.limit(1).count() > 0:
+        _update_current(spark, settings, affected)
 
 
 def run(settings: Settings, *, once: bool = True) -> None:

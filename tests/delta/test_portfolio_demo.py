@@ -2,7 +2,7 @@
 
 This reproducible test suite demonstrates three key platform capabilities:
 1. Duplicate handling - same event delivered multiple times is deduplicated
-2. Restart recovery - pipeline can restart from checkpoint without data loss/duplication
+2. Microbatch replay - a partial Silver write is repaired without duplicating history
 3. Late-correction restatement - late revisions trigger Gold RESTATED versions
 
 Run locally: uv run pytest tests/delta/test_portfolio_demo.py -v -m delta
@@ -14,8 +14,12 @@ from datetime import timezone
 
 import pytest
 from pyspark.sql import types as T
+from pyspark.sql.functions import sha2
 
+from ingestion.simulator import HvacSimulator
+from ingestion.simulator import build_correction
 from streaming.config import Settings
+from streaming.jobs import silver_transform
 from streaming.jobs.gold_metrics import FINAL
 from streaming.jobs.gold_metrics import OPEN
 from streaming.jobs.gold_metrics import RESTATED
@@ -24,8 +28,11 @@ from streaming.jobs.gold_metrics import publish_gold
 from streaming.jobs.reconciliation import reconcile_late_corrections
 from streaming.jobs.silver_transform import _merge_inserts
 from streaming.jobs.silver_transform import _process_microbatch
-from streaming.jobs.silver_transform import _update_current
 from streaming.spark_session import create_spark
+from streaming.transforms import flatten_parsed
+from streaming.transforms import parse_bronze
+from streaming.transforms import with_schema_version_header
+from streaming.transforms import with_validation
 
 pytestmark = pytest.mark.delta
 
@@ -140,64 +147,42 @@ def test_duplicate_conflict_detection_quarantines_different_payload(spark, tmp_p
     assert quarantine[0].kafka_offset == 200
 
 
-def test_restart_recovery_replays_from_checkpoint_without_duplication(spark, tmp_path):
-    """DEMO 2: Restart recovery.
-    
-    Simulate a pipeline crash and restart scenario:
-    1. Process batch 1, commit to Delta
-    2. Simulate checkpoint (Delta commit successful, checkpoint advanced)
-    3. Process batch 2
-    4. Simulate restart - replay batch 2 (checkpoint not advanced)
-    5. Verify no duplication - idempotent merge handles the replay
-    """
+def test_replayed_silver_batch_repairs_current_after_history_commit(spark, tmp_path, monkeypatch):
+    """Replay the same microbatch after a crash between the two Silver writes."""
     settings = Settings(root=tmp_path)
-    
-    event_time = datetime(2026, 10, 24, 10, 0, 0, tzinfo=timezone.utc)
-    bronze_ts = datetime(2026, 10, 24, 10, 1, 0, tzinfo=timezone.utc)
-    
-    schema = T.StructType(
-        [
-            T.StructField("event_id", T.StringType(), False),
-            T.StructField("logical_event_id", T.StringType(), False),
-            T.StructField("revision_number", T.IntegerType(), False),
-            T.StructField("event_time", T.TimestampType(), False),
-            T.StructField("power_kw", T.DoubleType(), True),
-            T.StructField("kafka_topic", T.StringType(), False),
-            T.StructField("kafka_partition", T.IntegerType(), False),
-            T.StructField("kafka_offset", T.LongType(), False),
-            T.StructField("kafka_timestamp", T.TimestampType(), False),
-            T.StructField("bronze_ingest_ts", T.TimestampType(), False),
-            T.StructField("silver_commit_ts", T.TimestampType(), False),
-            T.StructField("payload_hash", T.StringType(), False),
-            T.StructField("ingest_date", T.StringType(), False),
-        ]
-    )
-    
-    batch_1 = spark.createDataFrame(
-        [("evt-1", "logical-1", 1, event_time, 10.0, "hvac.telemetry", 0, 100, bronze_ts, bronze_ts, datetime.now(timezone.utc), "hash-1", "2026-10-24")],
-        schema,
-    )
-    _merge_inserts(spark, settings, batch_1, settings.silver_history_path)
-    _update_current(spark, settings, batch_1)
-    
-    assert settings.read_delta(spark, settings.silver_history_path).count() == 1
-    
-    batch_2 = spark.createDataFrame(
-        [("evt-2", "logical-2", 1, event_time, 20.0, "hvac.telemetry", 0, 200, bronze_ts, bronze_ts, datetime.now(timezone.utc), "hash-2", "2026-10-24")],
-        schema,
-    )
-    _merge_inserts(spark, settings, batch_2, settings.silver_history_path)
-    _update_current(spark, settings, batch_2)
-    
+    now = datetime.now(timezone.utc)
+    simulator = HvacSimulator(anomaly_rate=0, start_time=now - timedelta(minutes=1))
+    original = next(simulator.events(1))
+    correction = build_correction(simulator, original.event, new_power_kw=20)
+
+    def batch(wire, offset):
+        bronze = spark.createDataFrame(
+            [(wire.value, list(wire.headers), settings.topic, 0, offset, now, now)],
+            "value binary, headers array<struct<key:string,value:binary>>, topic string, "
+            "partition int, offset long, kafka_timestamp timestamp, ingest_ts timestamp",
+        ).withColumn("payload_hash", sha2("value", 256))
+        return with_validation(flatten_parsed(parse_bronze(with_schema_version_header(bronze))))
+
+    _process_microbatch(spark, settings, batch(original, 100))
+    revision = batch(correction, 101)
+
+    def fail_before_current(*args):
+        raise RuntimeError("interrupted before updating current")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(silver_transform, "_update_current", fail_before_current)
+        with pytest.raises(RuntimeError, match="interrupted before updating current"):
+            _process_microbatch(spark, settings, revision)
+
+    assert settings.read_delta(spark, settings.silver_current_path).first().revision_number == 1
     assert settings.read_delta(spark, settings.silver_history_path).count() == 2
-    
-    _merge_inserts(spark, settings, batch_2, settings.silver_history_path)
-    _update_current(spark, settings, batch_2)
-    
-    result = settings.read_delta(spark, settings.silver_history_path).collect()
-    assert len(result) == 2
-    event_ids = {r.event_id for r in result}
-    assert event_ids == {"evt-1", "evt-2"}
+
+    _process_microbatch(spark, settings, revision)
+
+    history = settings.read_delta(spark, settings.silver_history_path).collect()
+    assert sorted(row.revision_number for row in history) == [1, 2]
+    current = settings.read_delta(spark, settings.silver_current_path).collect()
+    assert [(row.event_id, row.power_kw) for row in current] == [(correction.event["event_id"], 20.0)]
 
 
 def test_late_correction_restatement_triggers_gold_restated(spark, tmp_path):
