@@ -78,9 +78,9 @@ tables:
       offset: Kafka offset within the partition.
       kafka_timestamp: Broker append time (UTC).
       headers: Kafka headers, including schema_version and event_type.
-      bronze_ingest_ts: Time Spark ingested the record (UTC).
+      ingest_ts: Time Spark ingested the record (UTC), exposed as bronze_ingest_ts in Silver.
       ingest_date:
-        description: Partition column, the UTC date of bronze_ingest_ts. Local only; the cloud table clusters by bronze_ingest_ts instead.
+        description: Partition column, the UTC date of ingest_ts. Local only; the cloud table clusters by ingest_ts instead.
         optional: true
       payload_hash: SHA-256 of the raw payload.
       wire_schema_version: schema_version header value used to choose the Avro reader schema.

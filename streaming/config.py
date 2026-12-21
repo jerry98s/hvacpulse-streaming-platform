@@ -88,7 +88,9 @@ class Settings:
     def delta_exists(self, spark, target: str) -> bool:
         if self.is_table_target(target):
             return spark.catalog.tableExists(target)
-        return (filesystem_path(target) / "_delta_log").exists()
+        log = filesystem_path(target) / "_delta_log"
+        # A writer creates the directory before publishing its first snapshot.
+        return (log / "00000000000000000000.json").is_file() or (log / "_last_checkpoint").is_file()
 
     def read_delta(self, spark, target: str):
         if self.is_table_target(target):
