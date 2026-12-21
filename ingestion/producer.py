@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import time
 from collections import Counter
+from threading import Event
 
 from ingestion.simulator import HvacSimulator
 from streaming.config import load_settings
@@ -27,6 +28,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rate", type=float, default=50.0, help="events per second")
     parser.add_argument("--duration-sec", type=float, default=60.0)
     parser.add_argument("--count", type=int, default=None, help="override duration with a fixed count")
+    parser.add_argument("--continuous", action="store_true", help="produce wall-clock air telemetry until shutdown")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--anomaly-rate", type=float, default=0.15)
     parser.add_argument("--source", choices=["air", "plant"], default="air")
@@ -40,10 +42,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("anomaly rate must be within [0,1]; replay requires --source plant")
     if args.wall_clock and args.source != "air":
         parser.error("--wall-clock requires --source air")
+    if args.continuous and (not args.wall_clock or args.count is not None or args.rate <= 0):
+        parser.error("--continuous requires --wall-clock and a positive rate, without --count")
     return args
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, stop: Event | None = None) -> int:
     from kafka import KafkaProducer
 
     args = parse_args(argv)
@@ -74,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
         simulator = PlantSimulator(Plant.load(config), seed=args.seed, replay=args.replay, anomaly_rate=args.anomaly_rate)
     else:
         simulator = HvacSimulator(seed=args.seed, anomaly_rate=args.anomaly_rate, wall_clock=args.wall_clock)
-    total = args.count if args.count is not None else int(args.rate * args.duration_sec)
+    total = None if args.continuous else args.count if args.count is not None else int(args.rate * args.duration_sec)
     interval = 1.0 / args.rate if args.rate > 0 else 0.0
 
     stats: Counter[str] = Counter()
@@ -82,6 +86,8 @@ def main(argv: list[str] | None = None) -> int:
     pending = []
     try:
         for wire in simulator.events(total):
+            if stop is not None and stop.is_set():
+                break
             pending.append(producer.send(args.topic, key=wire.key, value=wire.value, headers=list(wire.headers)))
             stats[wire.label] += 1
             if len(pending) >= 256:
@@ -92,7 +98,10 @@ def main(argv: list[str] | None = None) -> int:
                 elapsed = time.monotonic() - start
                 target = sum(stats.values()) * interval
                 if target > elapsed:
-                    time.sleep(target - elapsed)
+                    if stop is None:
+                        time.sleep(target - elapsed)
+                    else:
+                        stop.wait(target - elapsed)
         for future in pending:
             future.get(timeout=60)
         producer.flush()

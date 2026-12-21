@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 from deltalake import DeltaTable
+from deltalake.exceptions import TableNotFoundError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DATA_ROOT = Path(os.environ.get("HVACPULSE_DATA_ROOT", str(REPO_ROOT / ".local")))
@@ -21,15 +22,19 @@ def load(name: str) -> pd.DataFrame:
     path = DATA_ROOT / "delta" / name
     if not (path / "_delta_log").exists():
         return pd.DataFrame()
-    return DeltaTable(str(path)).to_pandas()
+    try:
+        return DeltaTable(str(path)).to_pandas()
+    except TableNotFoundError:  # Spark can create the log directory before its first commit.
+        return pd.DataFrame()
 
 
 st.set_page_config(page_title="HVACPulse", layout="wide")
-st.title("HVACPulse — telemetry to control")
+st.title("HVACPulse — equipment telemetry")
 st.caption(f"Data root: `{DATA_ROOT}`")
 
-tab_plant, tab_energy, tab_quality, tab_freshness, tab_recs = st.tabs(
-    ["Plant learning & control", "Air-handler energy", "Air-handler quality", "Freshness & compliance", "Advisory recommendations"]
+tab_energy, tab_quality, tab_freshness, tab_pipeline, tab_recs, tab_plant = st.tabs(
+    ["Air-handler energy", "Air-handler quality", "Freshness & compliance",
+     "Pipeline health", "Advisory recommendations", "Plant learning & control"]
 )
 
 with tab_plant:
@@ -37,7 +42,8 @@ with tab_plant:
 
     render_plant(load)
 
-with tab_energy:
+@st.fragment(run_every="5s")
+def render_energy():
     gold = load("gold_hvac_metrics_current")
     if gold.empty:
         st.info("No Gold metrics yet — run the pipeline first.")
@@ -47,23 +53,54 @@ with tab_energy:
         view = gold[gold["site_id"] == site]
         # Reported energy: FINAL and RESTATED only (matches mv_hvac_energy.reported_energy_kwh)
         reported_view = view[view["window_status"].isin(["FINAL", "RESTATED"])]
-        c1, c2, c3 = st.columns(3)
+        total = reported_view["energy_kwh"].sum(min_count=1)
+        c1, c2, c3, c4 = st.columns(4)
         c1.metric("Devices", view["device_id"].nunique())
-        c2.metric("Reported Energy (kWh)", round(reported_view["energy_kwh"].sum(), 2))
+        c2.metric("Observed energy (final kWh)", "—" if pd.isna(total) else round(total, 2))
         c3.metric("Restated windows", int((view["window_status"] == "RESTATED").sum()))
+        if "coverage" in view:
+            c4.metric("Incomplete windows", int(view["incomplete"].sum()))
+            st.caption("Energy includes covered time only. Zero measured power is different from a missing reading.")
         st.subheader("Energy per window")
         st.line_chart(
             view.pivot_table(
-                index="window_start", columns="device_id", values="energy_kwh", aggfunc="sum"
+                index="window_start", columns="device_id", values="energy_kwh", aggfunc="first"
             )
         )
-        st.subheader("Zone temperature vs setpoint")
+        if "coverage" in view:
+            st.subheader("Measurement coverage per window")
+            st.line_chart(view.pivot(index="window_start", columns="device_id", values="coverage"))
+        st.subheader("Zone temperature")
         st.line_chart(
             view.pivot_table(
                 index="window_start", columns="device_id", values="avg_zone_temp_c", aggfunc="mean"
             )
         )
         st.dataframe(view, use_container_width=True)
+
+
+with tab_energy:
+    render_energy()
+
+
+@st.fragment(run_every="5s")
+def render_pipeline_health():
+    for table, heading, timestamp, columns in (
+        ("ops_pipeline_stage_runs", "Stage attempts", "event_at",
+         ["stage_name", "status", "event_at", "duration_seconds", "input_rows", "error_message"]),
+        ("ops_dataset_publications", "Delta publications", "recorded_at",
+         ["table_name", "status", "recorded_at", "delta_version", "rows_written", "error_message"]),
+    ):
+        st.subheader(heading)
+        rows = load(table)
+        if rows.empty:
+            st.info("No audit records yet.")
+        else:
+            st.dataframe(rows.sort_values(timestamp, ascending=False).head(20)[columns], hide_index=True)
+
+
+with tab_pipeline:
+    render_pipeline_health()
 
 with tab_quality:
     scorecard = load("gold_data_quality_scorecard")

@@ -34,6 +34,7 @@ from pyspark.sql.functions import concat
 from pyspark.sql.functions import countDistinct
 from pyspark.sql.functions import lit
 from pyspark.sql.functions import row_number
+from pyspark.sql.streaming import StreamingQuery
 from pyspark.sql.window import Window
 
 from quality.rules import IDEMPOTENCY_CONFLICT
@@ -192,8 +193,7 @@ def _publish_microbatch(spark: SparkSession, settings: Settings, batch_df: DataF
         _update_current(spark, settings, affected)
 
 
-def run(settings: Settings, *, once: bool = True) -> None:
-    spark = create_spark("hvacpulse-silver-transform", delta=True)
+def start_query(spark: SparkSession, settings: Settings, *, once: bool = False) -> StreamingQuery:
     known_devices = read_known_devices(settings.known_devices_csv)
 
     bronze = settings.read_delta_stream(spark, settings.bronze_path)
@@ -231,14 +231,18 @@ def run(settings: Settings, *, once: bool = True) -> None:
     )
     if once:
         writer = writer.trigger(availableNow=True)
-    # Bronze is a Lakeflow table in the cloud; the stream's end offsets record its version.
+    return writer.start()
+
+
+def run(settings: Settings, *, once: bool = True) -> None:
+    spark = create_spark("hvacpulse-silver-transform", delta=True)
     with StageRun(
         spark,
         settings,
         "silver_transform",
         outputs=["silver_telemetry_history", "silver_telemetry_current", "quarantine_events"],
     ) as stage:
-        query = writer.start()
+        query = start_query(spark, settings, once=once)
         query.awaitTermination()
         stage.record_stream(query)
 

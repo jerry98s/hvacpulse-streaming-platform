@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+from itertools import repeat
 from pathlib import Path
 from uuid import uuid4
 
@@ -215,7 +216,7 @@ class HvacSimulator:
 
     # -- public API ---------------------------------------------------------
 
-    def events(self, count: int) -> Iterator[SimulatedEvent]:
+    def events(self, count: int | None) -> Iterator[SimulatedEvent]:
         anomaly_handlers = {
             LATE: self._late,
             OUT_OF_ORDER: self._out_of_order,
@@ -225,7 +226,7 @@ class HvacSimulator:
             FROZEN_SENSOR: self._frozen_sensor,
             CORRUPT_BYTES: self._corrupt_bytes,
         }
-        for _ in range(count):
+        for _ in range(count) if count is not None else repeat(None):
             if self._live_id:
                 self._clock = datetime.now(timezone.utc)
             device = self._rng.choice(self.devices)

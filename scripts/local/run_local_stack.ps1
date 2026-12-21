@@ -13,7 +13,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet("up", "down", "topics", "simulate", "bronze", "silver", "gold",
                  "quality", "recommendations", "reconcile", "benchmark", "dashboard",
-                 "maintain", "semantic", "test", "verify", "health", "all", "plant-all", "plant-cycle",
+                 "maintain", "semantic", "test", "verify", "health", "all", "live", "plant-all", "plant-cycle",
                  "plant-silver", "features", "train", "control")]
     [string]$Task,
 
@@ -42,10 +42,17 @@ if ($Live -and $Task -notin @("simulate", "bronze", "silver", "benchmark")) {
 if ($Live -and -not $env:HVACPULSE_DATA_ROOT) {
     throw "Set HVACPULSE_DATA_ROOT to a separate live-run directory."
 }
-if ($Live -and ($env:HVACPULSE_CHECKPOINT_ROOT -or ($env:HVACPULSE_CATALOG -and $env:HVACPULSE_SCHEMA))) {
+if (($Live -or $Task -eq "live") -and ($env:HVACPULSE_CHECKPOINT_ROOT -or ($env:HVACPULSE_CATALOG -and $env:HVACPULSE_SCHEMA))) {
     throw "-Live uses local tables and checkpoints under HVACPULSE_DATA_ROOT. Unset the checkpoint and Unity Catalog overrides."
 }
 $PreviousTopic = $env:HVACPULSE_TOPIC
+$PreviousDataRoot = $env:HVACPULSE_DATA_ROOT
+if ($Task -eq "live") {
+    if (-not $PSBoundParameters.ContainsKey("Topic")) { $Topic = "hvac.telemetry.live" }
+    if (-not $PSBoundParameters.ContainsKey("Rate")) { $Rate = 10.0 }
+    if (-not $env:HVACPULSE_DATA_ROOT) { $env:HVACPULSE_DATA_ROOT = Join-Path $RepoRoot ".local/live" }
+}
+$LimitLive = $PSBoundParameters.ContainsKey("Count")
 $env:HVACPULSE_TOPIC = $Topic
 
 function Invoke-Plant {
@@ -123,6 +130,17 @@ function Invoke-Bronze {
     } finally { Pop-Location }
 }
 
+function Invoke-Live {
+    Invoke-Topics
+    Push-Location $RepoRoot
+    try {
+        $Limit = @()
+        if ($LimitLive) { $Limit += @("--count", "$Count") }
+        & $Python -m streaming.jobs.local_live --rate $Rate --anomaly-rate $AnomalyRate @Limit
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally { Pop-Location }
+}
+
 function Invoke-Silver {
     Push-Location $RepoRoot
     try {
@@ -178,7 +196,7 @@ function Invoke-Benchmark {
 function Invoke-Dashboard {
     Push-Location $RepoRoot
     try {
-        & $Python -m streamlit run dashboard\app.py
+        & $Python -m streamlit run dashboard/app.py
     } finally { Pop-Location }
 }
 
@@ -268,6 +286,7 @@ switch ($Task) {
     "test"     { Invoke-Test }
     "verify"   { Invoke-Verify }
     "health"   { Invoke-Health }
+    "live"     { Invoke-Live }
     "all" {
         Invoke-Up
         Invoke-Topics
@@ -288,4 +307,5 @@ switch ($Task) {
 } finally {
     $env:HVACPULSE_RUN_ID = $PreviousRunId
     $env:HVACPULSE_TOPIC = $PreviousTopic
+    $env:HVACPULSE_DATA_ROOT = $PreviousDataRoot
 }

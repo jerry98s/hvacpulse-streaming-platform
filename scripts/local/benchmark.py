@@ -58,7 +58,7 @@ def measure_live(topic: str, expected: int, timeout: int) -> pd.DataFrame:
     deadline = time.monotonic() + timeout
     table = None
     version = None
-    latencies: dict[str, float] = {}
+    timings: dict[str, tuple[float, ...]] = {}
     print(f"Ready: send {expected} wall-clock events without anomalies to {topic}.", flush=True)
     while time.monotonic() < deadline:
         if table is None and (path / "_delta_log").is_dir():
@@ -70,21 +70,34 @@ def measure_live(topic: str, expected: int, timeout: int) -> pd.DataFrame:
             if table.version() != version:
                 version = table.version()
                 rows = table.to_pandas(
-                    columns=["event_id", "event_time"],
+                    columns=["event_id", "event_time", "kafka_timestamp", "bronze_ingest_ts", "silver_commit_ts"],
                     filters=[("kafka_topic", "=", topic), ("event_time", ">=", started)],
                 )
                 observed = datetime.now(timezone.utc)
                 if rows["event_id"].duplicated().any() or len(rows) > expected:
                     raise ValueError(f"Unexpected Silver rows in live cohort (read {len(rows)}, expected {expected}).")
-                for event_id, event_time in rows.itertuples(index=False, name=None):
+                for event_id, event_time, kafka_ts, bronze_ts, silver_ts in rows.itertuples(index=False, name=None):
+                    if event_id in timings:
+                        continue
                     latency = (observed - event_time).total_seconds()
                     if latency < 0:
                         raise ValueError("Future event timestamp in live cohort; use wall-clock events on this host.")
-                    latencies.setdefault(event_id, latency)
-                if len(latencies) == expected:
-                    return pd.DataFrame({"sensor_to_silver_visible_s": percentiles(pd.Series(latencies))}).T
+                    timings[event_id] = (
+                        latency,
+                        (kafka_ts - event_time).total_seconds(),
+                        (bronze_ts - kafka_ts).total_seconds(),
+                        (silver_ts - bronze_ts).total_seconds(),
+                        (observed - silver_ts).total_seconds(),
+                    )
+                if len(timings) == expected:
+                    phases = pd.DataFrame.from_records(
+                        list(timings.values()),
+                        columns=["sensor_to_silver_visible_s", "sensor_to_kafka_s", "kafka_to_bronze_write_s",
+                                 "bronze_to_silver_write_s", "silver_write_to_visible_s"],
+                    )
+                    return pd.DataFrame({name: percentiles(phases[name]) for name in phases}).T
         time.sleep(1)
-    raise TimeoutError(f"Timed out with {len(latencies)}/{expected} accepted events visible in Silver.")
+    raise TimeoutError(f"Timed out with {len(timings)}/{expected} accepted events visible in Silver.")
 
 
 def main() -> int:
@@ -103,6 +116,7 @@ def main() -> int:
             print(exc)
             return 1
         print(f"Observed {args.live_count} accepted events (seconds; includes polling and read time).")
+        print("Kafka timestamps follow broker configuration; Bronze and Silver write times are not commit times.")
         print(report.to_string())
         if args.csv:
             report.to_csv(args.csv)

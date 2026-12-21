@@ -2,27 +2,39 @@
 
 [![ci](https://github.com/jerry98s/hvacpulse-streaming-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/jerry98s/hvacpulse-streaming-platform/actions/workflows/ci.yml)
 
-## Proof / Run Evidence
+## Business Problem
 
-| Signal | What to check |
-|---|---|
-| **CI** | The badge above. Every push to `main` runs Ruff, unit tests, Spark and Delta suites, dashboard render tests, a live Kafka-to-mock-control integration test, both Avro compatibility checks, and Terraform fmt/validate. |
-| **Live benchmark** | [Run a concurrent Kafka → Bronze → Silver benchmark](docs/runbooks/live-streaming.md) and measure when an observer can read accepted rows. The five-second p95 target is not a demonstrated SLA. |
-| **Idempotent writes** | [Delta tests](tests/delta/test_portfolio_demo.py) verify that replay repairs Silver current after a partial write without duplicating history. |
-| **Restatement** | Gold `OPEN → FINAL → RESTATED` with `metric_version` + `_content_hash`; a corrected window keeps prior versions in `gold_hvac_metrics_history`. |
-| **Contracts** | `contracts/check_compatibility.py` enforces transitive backward compatibility across all retained Avro versions in CI. |
+Facilities teams need to know whether equipment used less energy or its sensors
+stopped reporting. HVACPulse keeps the original delivery, separates invalid
+data from operational alarms, and restates published energy when observations
+change.
 
-**Verify it yourself** (three commands, no secrets needed):
+```text
+Avro telemetry → Kafka / Event Hubs → Spark Structured Streaming
+  → Delta Bronze → Silver history / current / quarantine → Gold → Dashboard
+```
+
+![Air-handler energy dashboard](docs/assets/dashboard-air-handler.png)
+
+## Measured Local Performance
+
+The [live benchmark](docs/runbooks/live-streaming.md) accepted all 600 events at
+10 events/s, with 8.625 s p50 and **13.404 s p95** sensor-to-Silver visibility.
+After a forced Silver stop, a separate 300-event cohort caught up in about
+**30 seconds** with no duplicate keys. The five-second p95 target was not met.
+
+## Quick Start
+
+With Docker and Java 17 available:
 
 ```powershell
 uv sync --group dev --group dashboard
-uv run pytest tests/unit -m unit
-.\scripts\local\run_local_stack.ps1 -Task all
+.\scripts\local\run_local_stack.ps1 -Task up
+.\scripts\local\run_local_stack.ps1 -Task live
 ```
 
-The dashboard below reads the Delta tables directly over delta-rs (no Spark session):
-
-![Air-handler energy dashboard](docs/assets/dashboard-air-handler.png)
+Use `-Task all` for the deterministic bounded demo. The [live runbook](docs/runbooks/live-streaming.md)
+shows how to open the dashboard, stop and restart, and repeat the benchmark.
 
 ## What the Platform Does
 
@@ -30,14 +42,14 @@ HVACPulse turns unreliable equipment telemetry into trusted operations and energ
 
 1. **Ingest:** Bronze preserves every Kafka delivery, including retries and corrupt bytes.
 2. **Canonicalize:** Silver validates Avro, resolves retries and revisions, and maintains current readings. Corrupt records go to quarantine; valid alarming readings remain available for operational signals.
-3. **Analyze:** Gold publishes energy, sample coverage and equipment-health metrics. The local demo runs these as bounded jobs. Energy currently assumes the configured reporting interval; it does not integrate irregular samples or impute gaps.
+3. **Analyze:** Gold integrates measured power over capped event-time intervals and shows how much of each window was covered. Missing time is not imputed. The live demo refreshes the same bounded Gold calculation while Bronze and Silver stream.
 4. **Reconcile:** Late revisions can restate published energy windows without deleting their prior versions.
 
 Cooling-load models, optimization and simulated feedback are an [optional mock-plant application](docs/runbooks/plant-pipeline.md), not prerequisites for this flow. Plant snapshots keep their own immutable business grain; they do not inherit air-handler revision semantics.
 
 ---
 
-## Business Problem
+## Industry Context
 
 Industrial HVAC optimization depends on high-quality, timely sensor data.
 
