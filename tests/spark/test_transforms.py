@@ -7,6 +7,7 @@ simulator produces, then asserts the exact quarantine error codes.
 import io
 import random
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 
 import pytest
@@ -192,3 +193,52 @@ def test_energy_rejects_missing_report_intervals(spark):
     silver = spark.createDataFrame([], "device_id string")
     with pytest.raises(ValueError, match="report interval"):
         compute_window_metrics(silver, {})
+
+
+def _power_readings(spark, rows):
+    return spark.createDataFrame(
+        [("site-1", device, ts, kw, 22.0, 50.0) for device, ts, kw in rows],
+        "site_id string, device_id string, event_time timestamp, power_kw double, "
+        "zone_temp_c double, relative_humidity_pct double",
+    )
+
+
+def test_irregular_sampling_and_gaps_are_measured_by_duration(spark):
+    start = datetime(2026, 8, 26, 10, tzinfo=timezone.utc)
+    points = [(50, 50.0), (0, 100.0), (60, 80.0), (10, 200.0)]
+    readings = _power_readings(spark, [
+        (device, start + timedelta(minutes=minute), kw)
+        for device in ["full", "capped"] for minute, kw in points
+    ] + [("missing", start, None), ("off", start, 0.0)])
+    rows = {
+        row.device_id: row for row in compute_window_metrics(
+            readings, dict.fromkeys(["full", "capped", "missing", "off"], 300.0),
+            max_hold_sec={"full": 2400.0}, window_duration="1 hour",
+        ).filter("hour(window_start) = 10").collect()
+    }
+
+    assert rows["full"].energy_kwh == pytest.approx(158.333333)
+    assert rows["full"].coverage == 1
+    assert rows["capped"].energy_kwh == pytest.approx(350 * 5 / 60)
+    assert rows["capped"].coverage == 0.25
+    assert rows["capped"].incomplete
+    assert (rows["missing"].energy_kwh, rows["missing"].coverage) == (None, 0)
+    assert (rows["off"].energy_kwh, rows["off"].coverage) == (0, pytest.approx(5 / 60, abs=1e-6))
+
+
+@pytest.mark.parametrize("duration", ["1 hour", "1 day"])
+def test_late_point_rebuilds_both_windows_at_midnight(spark, duration):
+    boundary = datetime(2026, 8, 27, tzinfo=timezone.utc)
+    readings = [("ahu", boundary - timedelta(minutes=10), 100.0), ("ahu", boundary + timedelta(minutes=10), None)]
+    late = ("ahu", boundary - timedelta(minutes=5), 160.0)
+
+    def energy(rows):
+        return [
+            row.energy_kwh for row in compute_window_metrics(
+                _power_readings(spark, rows), {"ahu": 60.0}, max_hold_sec={"ahu": 1200.0},
+                window_duration=duration,
+            ).orderBy("window_start").collect()
+        ]
+
+    assert energy(readings) == pytest.approx([16.666667, 16.666667])
+    assert energy([late, *readings]) == pytest.approx([21.666667, 26.666667])

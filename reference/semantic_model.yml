@@ -138,9 +138,9 @@ tables:
       max_power_kw: Peak instantaneous power in kilowatts.
       avg_zone_temp_c: Mean zone temperature in degrees Celsius.
       avg_humidity_pct: Mean relative humidity in percent.
-      energy_kwh: Energy in kWh, the sum of power_kw times the device expected report interval, divided by 3600, rounded to 6 decimals.
-      coverage: Observed readings divided by expected readings in the window, from 0 to 1+. Above 1 indicates duplicate or higher-frequency data.
-      incomplete: True when coverage is below 0.95; FINAL windows can still be incomplete when samples are missing.
+      energy_kwh: Power integrated over covered event-time intervals in kWh, rounded to 6 decimals; null when no power interval is covered.
+      coverage: Covered power measurement time divided by total window duration, from 0 to 1.
+      incomplete: True when time coverage is below 0.95; FINAL windows can still be incomplete.
       window_status: OPEN while the window can still change, FINAL ten minutes after it closes, RESTATED when a FINAL window changed.
       _content_hash: SHA-256 of the metric values; a change creates a new metric_version.
       metric_version: Publication version of the window, starting at 1.
@@ -155,7 +155,7 @@ tables:
     columns:
       <<: *gold_metrics
       published_at: Time this version was published.
-      calculation_version: Version of the metric formulas that produced the row, such as gold-v2.
+      calculation_version: Version of the metric formulas that produced the row; gold-v3 uses capped event-time intervals.
 
   gold_data_quality_scorecard:
     layer: gold

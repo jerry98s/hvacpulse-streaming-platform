@@ -41,12 +41,14 @@ class EquipmentLimits:
     humidity_max_pct: float
     expected_report_interval_sec: float
     commissioning_status: str
+    energy_max_hold_sec: float | None = None
 
 
 def load_equipment_limits(csv_path: Path | str = REFERENCE_CSV) -> dict[str, EquipmentLimits]:
     limits: dict[str, EquipmentLimits] = {}
     with open(csv_path, newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
+            hold = row.get("energy_max_hold_sec")
             limits[row["device_id"]] = EquipmentLimits(
                 device_id=row["device_id"],
                 site_id=row["site_id"],
@@ -58,6 +60,7 @@ def load_equipment_limits(csv_path: Path | str = REFERENCE_CSV) -> dict[str, Equ
                 humidity_max_pct=float(row["humidity_max_pct"]),
                 expected_report_interval_sec=float(row["expected_report_interval_sec"]),
                 commissioning_status=row["commissioning_status"],
+                energy_max_hold_sec=float(hold) if hold else None,
             )
     return limits
 

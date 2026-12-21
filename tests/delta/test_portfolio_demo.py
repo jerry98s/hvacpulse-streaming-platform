@@ -185,7 +185,7 @@ def test_replayed_silver_batch_repairs_current_after_history_commit(spark, tmp_p
     assert [(row.event_id, row.power_kw) for row in current] == [(correction.event["event_id"], 20.0)]
 
 
-def test_late_correction_restatement_triggers_gold_restated(spark, tmp_path):
+def test_late_correction_restatement_triggers_gold_restated(spark, tmp_path, monkeypatch):
     """DEMO 3: Late-correction restatement.
     
     A FINAL Gold window is published based on initial Silver data.
@@ -216,8 +216,8 @@ def test_late_correction_restatement_triggers_gold_restated(spark, tmp_path):
     
     initial_silver = spark.createDataFrame(
         [
-            ("site-1", "ahu-1", "evt-1", "logical-1", 1, window_start, 10.0, 22.0, 50.0, "2026-10-24"),
-            ("site-1", "ahu-1", "evt-2", "logical-2", 1, window_start + timedelta(seconds=30), 10.0, 22.0, 50.0, "2026-10-24"),
+            ("site-1", "ahu-1", "evt-1", "logical-1", 1, window_start + timedelta(seconds=50), 10.0, 22.0, 50.0, "2026-10-24"),
+            ("site-1", "ahu-1", "evt-2", "logical-2", 1, window_start + timedelta(seconds=70), 10.0, 22.0, 50.0, "2026-10-24"),
         ],
         silver_schema,
     )
@@ -226,6 +226,7 @@ def test_late_correction_restatement_triggers_gold_restated(spark, tmp_path):
     metrics_open = compute_window_metrics(
         settings.read_delta(spark, settings.silver_current_path),
         {"ahu-1": 5.0},
+        max_hold_sec={"ahu-1": 20.0},
         window_duration="1 minute",
         now=base_time + timedelta(minutes=2),
     )
@@ -238,6 +239,7 @@ def test_late_correction_restatement_triggers_gold_restated(spark, tmp_path):
     metrics_final = compute_window_metrics(
         settings.read_delta(spark, settings.silver_current_path),
         {"ahu-1": 5.0},
+        max_hold_sec={"ahu-1": 20.0},
         window_duration="1 minute",
         now=finalize_time,
     )
@@ -249,8 +251,8 @@ def test_late_correction_restatement_triggers_gold_restated(spark, tmp_path):
     
     corrected_silver = spark.createDataFrame(
         [
-            ("site-1", "ahu-1", "evt-1", "logical-1", 1, window_start, 10.0, 22.0, 50.0, "2026-10-24"),
-            ("site-1", "ahu-1", "evt-3", "logical-2", 2, window_start + timedelta(seconds=30), 12.0, 22.0, 50.0, "2026-10-24"),
+            ("site-1", "ahu-1", "evt-3", "logical-1", 2, window_start + timedelta(seconds=50), 12.0, 22.0, 50.0, "2026-10-24"),
+            ("site-1", "ahu-1", "evt-2", "logical-2", 1, window_start + timedelta(seconds=70), 10.0, 22.0, 50.0, "2026-10-24"),
         ],
         silver_schema,
     )
@@ -265,25 +267,33 @@ def test_late_correction_restatement_triggers_gold_restated(spark, tmp_path):
     metrics_restated = compute_window_metrics(
         settings.read_delta(spark, settings.silver_current_path),
         {"ahu-1": 5.0},
+        max_hold_sec={"ahu-1": 20.0},
         window_duration="1 minute",
         now=finalize_time + timedelta(minutes=1),
     )
+    delta_table = Settings.delta_table
+
+    def fail_before_current(self, session, target):
+        if target == settings.gold_current_path:
+            raise RuntimeError("interrupted before updating Gold current")
+        return delta_table(self, session, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Settings, "delta_table", fail_before_current)
+        with pytest.raises(RuntimeError, match="interrupted before updating Gold current"):
+            publish_gold(spark, metrics_restated, settings)
+    assert {r.metric_version for r in settings.read_delta(spark, settings.gold_current_path).collect()} == {2}
     publish_gold(spark, metrics_restated, settings)
-    
-    current_restated = settings.read_delta(spark, settings.gold_current_path).first()
-    assert current_restated.window_status == RESTATED
-    assert current_restated.metric_version == 3
-    assert current_restated.restated_at is not None
-    
-    history = settings.read_delta(spark, settings.gold_history_path).collect()
-    assert len(history) == 3
-    statuses = {r.window_status for r in history}
-    assert OPEN in statuses
-    assert FINAL in statuses
-    assert RESTATED in statuses
-    
-    versions = {r.metric_version for r in history}
-    assert versions == {1, 2, 3}
+
+    current = settings.read_delta(spark, settings.gold_current_path).orderBy("window_start").collect()
+    assert [(r.window_status, r.metric_version) for r in current] == [(RESTATED, 3), (RESTATED, 3)]
+    assert [r.energy_kwh for r in current] == pytest.approx([0.033333, 0.047222])
+    assert all(r.restated_at is not None for r in current)
+
+    history = settings.read_delta(spark, settings.gold_history_path).orderBy("window_start", "metric_version").collect()
+    assert [r.metric_version for r in history] == [1, 2, 3, 1, 2, 3]
+    assert [r.window_status for r in history] == [OPEN, FINAL, RESTATED] * 2
+    assert [r.energy_kwh for r in history if r.metric_version == 2] == pytest.approx([0.027778, 0.041667])
 
 
 def test_late_correction_reconciliation_tracks_revisions(spark, tmp_path):
